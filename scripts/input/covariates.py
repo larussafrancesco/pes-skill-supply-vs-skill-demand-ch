@@ -1,5 +1,6 @@
 import polars as pl
 import os
+from abc import ABC, abstractmethod
 from datetime import datetime
 from scripts.input.spells.return_spell_info import InflowsIntoUnemployment
 from typing import Tuple
@@ -8,6 +9,7 @@ from scripts.input.utils import inflation_adjustment
 eval_window=("2021m1", "2025m12")
 input_dir = os.path.join(os.getcwd(), "data", "raw", "seco")
 output_dir = os.path.join(os.getcwd(), "data", "processed")
+label_dir = os.path.join(os.getcwd(), "value_labels")
 
 plasta_master_file = "stes_202101-202601.csv"
 asal_master_file = "asal_202101-202601.csv"
@@ -17,19 +19,57 @@ sanctions_file = "sankt_avam_202101-202601.csv"
 efforts_file = "arbm_202101-202601.csv"
 
 
+def read_labels(variable:str, folder:str) -> dict:
+    """Code -> label mapping of `variable`."""
+    labels = pl.read_csv(os.path.join(label_dir, folder, f"{variable}.csv"))
+    return dict(zip(labels[variable], labels["label"]))
 
-# data generating functions
-def fetch_or_generate_baseline_variables(month_in_ue_spell:int, eval_window:Tuple=eval_window) -> pl.DataFrame:
-    def fetch(month_in_ue_spell=month_in_ue_spell) -> pl.DataFrame:
-         if not os.path.exists(os.path.join(output_dir, "baseline_variables.csv")):
-             os.makedirs(os.path.join(output_dir), exist_ok=True)
-             generate()
 
-         return pl.scan_csv(os.path.join(output_dir, "baseline_variables.csv")).filter(pl.col("month_in_ue_spell") == month_in_ue_spell).drop("month_in_ue_spell").collect()
+# base classes
+class Covariates(ABC):
+    """A covariate table that is generated once, stored as csv in output_dir and read from there afterwards.
 
-    def generate(eval_window=eval_window):
+    Note: an existing csv is always reused, also if it was generated with a different eval_window.
+    Call generate() to overwrite it.
+    """
+    file_name: str
+
+    def __init__(self, eval_window:Tuple=eval_window):
+        self.eval_window = eval_window
+
+    @property
+    def path(self) -> str:
+        return os.path.join(output_dir, self.file_name)
+
+    @abstractmethod
+    def generate(self) -> None:
+        """Build the table and write it to self.path."""
+
+    def fetch(self) -> pl.DataFrame:
+        """Return the full table (generated first, if the csv does not exist)."""
+        if not os.path.exists(self.path):
+            self.generate()
+        return pl.read_csv(self.path)
+
+
+class MonthlyCovariates(Covariates):
+    """Covariate table with one row per spell and month in unemployment spell."""
+
+    def fetch(self, month_in_ue_spell:int) -> pl.DataFrame:
+        """Return the rows of one month in the unemployment spell (generated first, if the csv does not exist)."""
+        if not os.path.exists(self.path):
+            self.generate()
+        return pl.scan_csv(self.path).filter(pl.col("month_in_ue_spell") == month_in_ue_spell).drop("month_in_ue_spell").collect()
+
+
+# covariate classes
+class BaselineVariables(MonthlyCovariates):
+    """Socio-demographic characteristics."""
+    file_name = "baseline_variables.csv"
+
+    def generate(self) -> None:
         # data
-        inflows = InflowsIntoUnemployment(eval_window=eval_window).return_selected_inflows(lazy_mode=False)
+        inflows = InflowsIntoUnemployment(eval_window=self.eval_window).return_selected_inflows(lazy_mode=False)
         inflows = inflows.select("spell_id_ue", "pid", "inflow_month_ue", "month", "month_in_ue_spell")
 
         variables = ["persnr", "monat", "geschlecht", "geburtsdatum", "aufenthaltsstatus", "ausbildungsniveau", "muttersprache", "nationalitaet", "zivilstand", "sprachgebiet"] + [f"{lang}_{skill}" for lang in ["de", "fr", "it", "en"] for skill in ["schrift", "muend"]]
@@ -247,22 +287,17 @@ def fetch_or_generate_baseline_variables(month_in_ue_spell:int, eval_window:Tupl
         baseline_characteristics = baseline_characteristics.sort("spell_id_ue", "month_in_ue_spell")
         baseline_characteristics = baseline_characteristics.drop("month")
 
-        os.makedirs(os.path.join(output_dir), exist_ok=True)
-        baseline_characteristics.write_csv(os.path.join(output_dir, "baseline_variables.csv"))
+        os.makedirs(output_dir, exist_ok=True)
+        baseline_characteristics.write_csv(self.path)
 
-    return fetch()
 
-def fetch_or_generate_benefit_variables(month_in_ue_spell:int, eval_window:Tuple=eval_window) -> pl.DataFrame:
-    def fetch(month_in_ue_spell=month_in_ue_spell) -> pl.DataFrame:
-        if not os.path.exists(os.path.join(output_dir, "benefit_variables.csv")):
-            os.makedirs(os.path.join(output_dir), exist_ok=True)
-            generate()
+class BenefitVariables(MonthlyCovariates):
+    """Unemployment insurance benefits."""
+    file_name = "benefit_variables.csv"
 
-        return pl.scan_csv(os.path.join(output_dir, "benefit_variables.csv")).filter(pl.col("month_in_ue_spell") == month_in_ue_spell).drop("month_in_ue_spell").collect()
-
-    def generate(eval_window=eval_window):
+    def generate(self) -> None:
         # data
-        inflows = InflowsIntoUnemployment(eval_window=eval_window).return_selected_inflows(lazy_mode=False, collapse=False)
+        inflows = InflowsIntoUnemployment(eval_window=self.eval_window).return_selected_inflows(lazy_mode=False, collapse=False)
         inflows = inflows.select("spell_id_ue", "pid", "month_in_ue_spell", "month")
         benefit_information = pl.scan_csv(os.path.join(input_dir, asal_master_file), separator="\t", null_values=r"\N", schema_overrides={"grund_pauschale":pl.Utf8}).rename({"persnr":"pid", "monat":"month"}).drop("stes_id")
         benefit_information = benefit_information.select(
@@ -300,23 +335,18 @@ def fetch_or_generate_benefit_variables(month_in_ue_spell:int, eval_window:Tuple
         benefit_information = benefit_information.with_columns(pl.selectors.ends_with("uib_gross").fill_null(0.))
         benefit_information = benefit_information.with_columns(pl.col("num_affected_persons").backward_fill().forward_fill().over("spell_id_ue"))
 
-        os.makedirs(os.path.join(output_dir), exist_ok=True)
+        os.makedirs(output_dir, exist_ok=True)
         benefit_information = benefit_information.drop("month")
-        benefit_information.write_csv(os.path.join(output_dir, "benefit_variables.csv"))
+        benefit_information.write_csv(self.path)
 
-    return fetch()
 
-def fetch_or_generate_consultation_variables(month_in_ue_spell:int, eval_window:Tuple=eval_window) -> pl.DataFrame:
-    def fetch(month_in_ue_spell=month_in_ue_spell) -> pl.DataFrame:
-        if not os.path.exists(os.path.join(output_dir, "consultation_variables.csv")):
-            os.makedirs(output_dir, exist_ok=True)
-            generate()
+class ConsultationVariables(MonthlyCovariates):
+    """Consultations with the caseworker."""
+    file_name = "consultation_variables.csv"
 
-        return pl.scan_csv(os.path.join(output_dir,"consultation_variables.csv")).filter(pl.col("month_in_ue_spell") == month_in_ue_spell).drop("month_in_ue_spell").collect()
-
-    def generate(eval_window=eval_window):
+    def generate(self) -> None:
         # data
-        inflows = InflowsIntoUnemployment(eval_window=eval_window).return_selected_inflows(lazy_mode=False, collapse=False)
+        inflows = InflowsIntoUnemployment(eval_window=self.eval_window).return_selected_inflows(lazy_mode=False, collapse=False)
         inflows = inflows.select("spell_id_ue", "pid", "month", "month_in_ue_spell")
 
         fmt = "%Y-%m-%d %H:%M:%S"
@@ -343,17 +373,12 @@ def fetch_or_generate_consultation_variables(month_in_ue_spell:int, eval_window:
         consultation_data = consultation_data.with_columns(pl.col(c).cast(pl.Int64).alias(c) for c in ["spell_id_ue", "month_in_ue_spell"])
 
         os.makedirs(output_dir, exist_ok=True)
-        consultation_data.write_csv(os.path.join(output_dir, "consultation_variables.csv"))
+        consultation_data.write_csv(self.path)
 
-    return fetch()
 
-def fetch_or_generate_prospective_occ_variables(month_in_ue_spell:int, eval_window:Tuple=eval_window) -> pl.DataFrame:
-    def fetch(month_in_ue_spell=month_in_ue_spell) -> pl.DataFrame:
-        if not os.path.exists(os.path.join(output_dir, "prospective_occupational_variables.csv")):
-            os.makedirs(output_dir, exist_ok=True)
-            generate()
-
-        return pl.scan_csv(os.path.join(output_dir, "prospective_occupational_variables.csv")).filter(pl.col("month_in_ue_spell") == month_in_ue_spell).drop("month_in_ue_spell").collect()
+class ProspectiveOccVariables(MonthlyCovariates):
+    """Desired occupations, also relative to the last occupation."""
+    file_name = "prospective_occupational_variables.csv"
 
     OCC_VARS = [
         "des_occ_experienced", "des_occ_skilled",
@@ -370,20 +395,22 @@ def fetch_or_generate_prospective_occ_variables(month_in_ue_spell:int, eval_wind
     # Fallback, if no label file exists. PLEASE CHECK against the AVAM codebook!
     VERMITTELBARKEIT_CODES = {1: "leicht", 2: "mittel", 3: "schwer"}
 
-    def _vermittelbarkeit_code_map(label_dir):
+    def _vermittelbarkeit_code_map(self, label_dir):
         """Code (as text) -> label. Uses label_dir/stes_berufsdaten/vermittelbarkeit.csv
-        (columns: vermittelbarkeit, label), if it exists, otherwise VERMITTELBARKEIT_CODES."""
+        (columns: vermittelbarkeit, label), if it exists, otherwise self.VERMITTELBARKEIT_CODES."""
         path = os.path.join(label_dir, "stes_berufsdaten", "vermittelbarkeit.csv")
         if os.path.exists(path):
             lab = pl.read_csv(path, schema_overrides={"vermittelbarkeit": pl.String})
             return dict(zip(lab["vermittelbarkeit"].str.strip_chars(), lab["label"]))
-        return {str(k): v for k, v in VERMITTELBARKEIT_CODES.items()}
+        return {str(k): v for k, v in self.VERMITTELBARKEIT_CODES.items()}
 
+    @staticmethod
     def _month():
         """monat (YYYYMM) -> Date on the 1st of the month."""
         m = pl.col("monat").cast(pl.Int64)
         return pl.date(m // 100, m % 100, 1).alias("month")
 
+    @staticmethod
     def _flag(col, true_if):
         """True if `true_if`, null if col is null/'Keine Angaben', else False."""
         c = pl.col(col)
@@ -391,6 +418,7 @@ def fetch_or_generate_prospective_occ_variables(month_in_ue_spell:int, eval_wind
                 .when(c.is_null() | (c == "Keine Angaben")).then(None)
                 .otherwise(False))
 
+    @staticmethod
     def _isco_lookup(lf, folder, indicator, targets, overrides_by_level):
         """Hierarchical ISCO lookup (4d -> 3d -> 2d -> 1d).
 
@@ -417,9 +445,9 @@ def fetch_or_generate_prospective_occ_variables(month_in_ue_spell:int, eval_wind
         return (lf.with_columns(pick(c).alias(c) for c in targets)
                 .drop(f"{c}__{lvl}" for c in cols for lvl in (4, 3, 2, 1)))
 
-    def generate(eval_window=eval_window, label_dir=label_dir):
+    def generate(self) -> None:
         inflows = (
-            InflowsIntoUnemployment(eval_window=eval_window)
+            InflowsIntoUnemployment(eval_window=self.eval_window)
             .return_selected_inflows()
             .select(["spell_id_ue", "pid", "month", "month_in_ue_spell"])
             .lazy()
@@ -428,19 +456,19 @@ def fetch_or_generate_prospective_occ_variables(month_in_ue_spell:int, eval_wind
         # desired employment degree (max per person-month)
         asal = (
             pl.scan_csv(os.path.join(input_dir, asal_master_file), separator="\t")
-            .select(pl.col("persnr").alias("pid"), _month(),
+            .select(pl.col("persnr").alias("pid"), self._month(),
                     pl.col("vermittlungsgrad").alias("desired_employment_degree"))
-            .group_by(KEY).agg(pl.col("desired_employment_degree").max())
+            .group_by(self.KEY).agg(pl.col("desired_employment_degree").max())
         )
 
         # employability rating
         # The column is read as text so that both numeric codes and text labels work:
-        # codes are translated via VERMITTELBARKEIT_CODES (or a label file, if present),
+        # codes are translated via self.VERMITTELBARKEIT_CODES (or a label file, if present),
         # text labels ("schwer", "mittel", ...) stay unchanged.
-        code_map = _vermittelbarkeit_code_map(label_dir)
+        code_map = self._vermittelbarkeit_code_map(label_dir)
         plasta = (
             pl.scan_csv(os.path.join(input_dir, plasta_master_file), separator="\t", schema_overrides={"vermittelbarkeit": pl.String})
-            .select(pl.col("persnr").alias("pid"), _month(), pl.col("vermittelbarkeit").str.strip_chars().replace(code_map).alias("employability_rating"))
+            .select(pl.col("persnr").alias("pid"), self._month(), pl.col("vermittelbarkeit").str.strip_chars().replace(code_map).alias("employability_rating"))
             .with_columns(
                 pl.when(pl.col("employability_rating").is_null()).then(None)
                 .when(pl.col("employability_rating") == "Keine Angaben").then(None)
@@ -452,7 +480,7 @@ def fetch_or_generate_prospective_occ_variables(month_in_ue_spell:int, eval_wind
         )
         plasta = (
             pl.scan_csv(os.path.join(input_dir, plasta_master_file), separator="\t")
-            .select(pl.col("persnr").alias("pid"), _month(), pl.col("vermittelbarkeit"))
+            .select(pl.col("persnr").alias("pid"), self._month(), pl.col("vermittelbarkeit"))
             .with_columns(
                 pl.when(pl.col("vermittelbarkeit").is_null()).then(None)
                 .when(pl.col("vermittelbarkeit") == -1).then(None)
@@ -472,7 +500,7 @@ def fetch_or_generate_prospective_occ_variables(month_in_ue_spell:int, eval_wind
         occ = (
             pl.scan_csv(os.path.join(input_dir, ind_occ_file), separator="\t", null_values=r"\N")
             .select(
-                pl.col("persnr").alias("pid"), _month(),
+                pl.col("persnr").alias("pid"), self._month(),
                 (pl.col("gesucht_beruf") == "Y").fill_null(False).alias("des_occ"),
                 (pl.col("zuletzt_beruf") == "Y").fill_null(False).alias("last_occ"),
                 pl.col("isco5").alias("isco5d"),
@@ -481,12 +509,12 @@ def fetch_or_generate_prospective_occ_variables(month_in_ue_spell:int, eval_wind
             .with_columns((pl.col("isco5d") // 10 ** i).alias(f"isco{5 - i}d") for i in range(1, 5))
             .filter(pl.col("des_occ") | pl.col("last_occ"))
         )
-        occ = _isco_lookup(
+        occ = self._isco_lookup(
             occ, "ams_digicomp", indicator="digi_comp_overall", targets=["digi_comp_overall"],
             overrides_by_level={4: None, 3: {"routine_manual_last_occ": pl.Float64},
                                 2: {"routine_manual_last_occ": pl.Float64}, 1: {"routine_manual_last_occ": pl.Float64}},
         )
-        occ = _isco_lookup(
+        occ = self._isco_lookup(
             occ, "isco_to_routine_classification", indicator="non_routine_analytic", targets=["routine_task_intensity"],
             overrides_by_level={lvl: {"routine_manual_last_occ": pl.Float64} for lvl in (4, 3, 2, 1)},
         )
@@ -494,8 +522,8 @@ def fetch_or_generate_prospective_occ_variables(month_in_ue_spell:int, eval_wind
 
         last_occ = (
             occ.filter(pl.col("last_occ"))
-            .group_by(KEY).agg(pl.col(*isco, "digi_comp_overall", "routine_task_intensity").first())
-            .select(*KEY, *[pl.col(c).alias(f"last_occ_{c}") for c in
+            .group_by(self.KEY).agg(pl.col(*isco, "digi_comp_overall", "routine_task_intensity").first())
+            .select(*self.KEY, *[pl.col(c).alias(f"last_occ_{c}") for c in
                             [*isco, "digi_comp_overall", "routine_task_intensity"]])
         )
 
@@ -504,24 +532,24 @@ def fetch_or_generate_prospective_occ_variables(month_in_ue_spell:int, eval_wind
             occ.filter(pl.col("des_occ"))
             # the original loop ran range(min_year, max_year) -> the last year is excluded
             .filter(pl.col("month").dt.year() < pl.col("month").dt.year().max())
-            .select(*KEY, "erfahrung", "qualifikation", "funktion",
+            .select(*self.KEY, "erfahrung", "qualifikation", "funktion",
                     *[pl.col(c).alias(des + c) for c in [*isco, "digi_comp_overall", "routine_task_intensity"]])
-            .join(last_occ, on=KEY, how="left", validate="m:1", maintain_order="left")
-            .group_by(KEY).agg(
-                _flag("erfahrung",
+            .join(last_occ, on=self.KEY, how="left", validate="m:1", maintain_order="left")
+            .group_by(self.KEY).agg(
+                self._flag("erfahrung",
                       pl.col("erfahrung").is_in(["weniger als 1 Jahr", "1 - 3 Jahre", "mehr als 3 Jahre"])).max().alias(
                     "des_occ_experienced"),
-                _flag("qualifikation", pl.col("qualifikation").is_in(["gelernt", "angelernt"])).max().alias(
+                self._flag("qualifikation", pl.col("qualifikation").is_in(["gelernt", "angelernt"])).max().alias(
                     "des_occ_skilled"),
-                _flag("funktion", pl.col("funktion") == "Hilfsfunktion").max().alias("seeks_support_role"),
-                _flag("funktion", pl.col("funktion") == "Fachfunktion").max().alias("seeks_specialist_role"),
-                _flag("funktion", pl.col("funktion") == "Kaderfunktion").max().alias("seeks_management_role"),
+                self._flag("funktion", pl.col("funktion") == "Hilfsfunktion").max().alias("seeks_support_role"),
+                self._flag("funktion", pl.col("funktion") == "Fachfunktion").max().alias("seeks_specialist_role"),
+                self._flag("funktion", pl.col("funktion") == "Kaderfunktion").max().alias("seeks_management_role"),
                 pl.col(des + "isco5d").n_unique().alias("des_occ_search_breadth"),
                 # x != y is null as soon as one side is null -> identical to the when/then chain
                 *[(pl.col(f"{des}isco{i}d") != pl.col(f"{last}isco{i}d")).max().alias(f"seeks_different_job_isco{i}d")
                   for i in range(1, 6)],
-                (pl.col(last + "isco1d").replace(ISCO1D_TO_SKILL_LEVEL) > pl.col(des + "isco1d").replace(
-                    ISCO1D_TO_SKILL_LEVEL)).max().alias("seeks_higher_isco_skill_level_occ"),
+                (pl.col(last + "isco1d").replace(self.ISCO1D_TO_SKILL_LEVEL) > pl.col(des + "isco1d").replace(
+                    self.ISCO1D_TO_SKILL_LEVEL)).max().alias("seeks_higher_isco_skill_level_occ"),
                 (pl.col(last + "digi_comp_overall") < pl.col(des + "digi_comp_overall")).max().alias(
                     "seeks_higher_digi_comp_occ"),
                 (pl.col(des + "digi_comp_overall") - pl.col(last + "digi_comp_overall")).max().alias(
@@ -535,12 +563,12 @@ def fetch_or_generate_prospective_occ_variables(month_in_ue_spell:int, eval_wind
 
         output_data = (
             inflows
-            .join(occ_data, on=KEY, how="left", validate="1:1", maintain_order="left")
-            .join(plasta, on=KEY, how="left", validate="1:1", maintain_order="left")
-            .join(asal, on=KEY, how="left", validate="1:1", maintain_order="left")
+            .join(occ_data, on=self.KEY, how="left", validate="1:1", maintain_order="left")
+            .join(plasta, on=self.KEY, how="left", validate="1:1", maintain_order="left")
+            .join(asal, on=self.KEY, how="left", validate="1:1", maintain_order="left")
             .with_columns(
                 *[pl.col(c).fill_null(strategy="forward").fill_null(strategy="backward").over("spell_id_ue") for c in
-                  OCC_VARS],
+                  self.OCC_VARS],
                 pl.col("desired_employment_degree").fill_null(strategy="backward").fill_null(strategy="forward").over(
                     "spell_id_ue").alias("des_emp_degree"),
             )
@@ -549,25 +577,17 @@ def fetch_or_generate_prospective_occ_variables(month_in_ue_spell:int, eval_wind
         )
 
         os.makedirs(output_dir, exist_ok=True)
-        output_data.write_csv(os.path.join(output_dir, "prospective_occupational_variabless.csv"))
+        output_data.write_csv(self.path)
 
-    return fetch()
 
-def fetch_or_generate_labor_market_history_variables(month_in_ue_spell:int, eval_window:Tuple=eval_window) -> pl.DataFrame:
+class LaborMarketHistoryVariables(MonthlyCovariates):
+    """Unemployment and benefit history."""
+    file_name = "lmh_variables.csv"
 
-    first_year = int(eval_window[0][:4])
-    last_year = int(eval_window[1][:4])
-    backward_intervals = [6, 12, 18, 24, 36, 48]
+    BACKWARD_INTERVALS = [6, 12, 18, 24, 36, 48]
 
-    def fetch(month_in_ue_spell=month_in_ue_spell) -> pl.DataFrame:
-        if not os.path.exists(os.path.join(output_dir,"lmh_variables.csv")):
-            os.makedirs(output_dir, exist_ok=True)
-            generate()
-        else:
-            return pl.read_csv(os.path.join(output_dir, "lmh_variables.csv")).filter(pl.col("month_in_ue_spell")==month_in_ue_spell).drop("month_in_ue_spell")
-
-    def generate(eval_window=eval_window):
-        inflows = InflowsIntoUnemployment(eval_window=eval_window).return_selected_inflows()
+    def generate(self) -> None:
+        inflows = InflowsIntoUnemployment(eval_window=self.eval_window).return_selected_inflows()
         inflows = inflows.select("spell_id_ue", "pid", "month", "month_in_ue_spell")
 
         asal_master_data = (
@@ -583,9 +603,9 @@ def fetch_or_generate_labor_market_history_variables(month_in_ue_spell:int, eval
         asal_master_data = inflation_adjustment(asal_master_data, "btr_taggeld").rename({"btr_taggeld":"uib_gross"})
         asal_master_data = asal_master_data.sort("pid", "month")
 
-        lmh_vars = inflows.with_columns(pl.col("month").dt.offset_by(f"-{m}mo").alias(f"month_{m}_before") for m in backward_intervals)
+        lmh_vars = inflows.with_columns(pl.col("month").dt.offset_by(f"-{m}mo").alias(f"month_{m}_before") for m in self.BACKWARD_INTERVALS)
 
-        for m in backward_intervals:
+        for m in self.BACKWARD_INTERVALS:
             uib = lmh_vars.select("spell_id_ue", "pid", "month", f"month_{m}_before").rename({"month":"cal_month_in_ue"})
             uib = uib.join(asal_master_data.select("pid", "month", "uib_gross"), on="pid", how="left")
             uib = uib.filter((pl.col("month")>=pl.col(f"month_{m}_before")) & (pl.col("month")<pl.col(f"cal_month_in_ue")))
@@ -638,7 +658,7 @@ def fetch_or_generate_labor_market_history_variables(month_in_ue_spell:int, eval
         del _ue_info
 
         ue_info = ue_info.select("spell_id_ue", "pid", "month")
-        for m in backward_intervals:
+        for m in self.BACKWARD_INTERVALS:
             share_ue = lmh_vars.select("spell_id_ue", "pid", "month", f"month_{m}_before").rename({"month": "cal_month_in_ue"})
             share_ue = share_ue.join(ue_info, on="pid", how="left")
             share_ue = share_ue.filter(((pl.col("month")>=pl.col(f"month_{m}_before")) & (pl.col("month")<pl.col("cal_month_in_ue"))))
@@ -656,11 +676,13 @@ def fetch_or_generate_labor_market_history_variables(month_in_ue_spell:int, eval
         lmh_vars = lmh_vars.drop("pid", "month")
 
         os.makedirs(output_dir, exist_ok=True)
-        lmh_vars.write_csv(os.path.join(output_dir, f"lmh_variables.csv"))
+        lmh_vars.write_csv(self.path)
 
-    return fetch()
 
-def fetch_or_generate_labor_market_macro_variables(month_in_ue_spell:int, eval_window:Tuple=eval_window) -> pl.DataFrame:
+class LaborMarketMacroVariables(MonthlyCovariates):
+    """Regional labor market conditions and caseload of the PES."""
+    file_name = "labor_market_macro_variables.csv"
+
     MONTHS_DE = {
         "Januar": 1, "Februar": 2, "März": 3, "April": 4, "Mai": 5, "Juni": 6,
         "Juli": 7, "August": 8, "September": 9, "Oktober": 10, "November": 11, "Dezember": 12,
@@ -731,14 +753,95 @@ def fetch_or_generate_labor_market_macro_variables(month_in_ue_spell:int, eval_w
         'Zürich': 'ZH',
     }
 
-    def fetch(month_in_ue_spell=month_in_ue_spell) -> pl.DataFrame:
-        if not os.path.exists(os.path.join(output_dir, "labor_market_macro_variables.csv")):
-            os.makedirs(output_dir, exist_ok=True)
-            generate()
+    @staticmethod
+    def _read_fso_data(file_name:str, variable_name:str):
+        if file_name=="CH1.BESTA,DF_BESTA_EMPL2,1.0.0,filtered,2026-12-20 17-27-32.xlsx":
+            data = pl.read_excel(os.path.join(input_dir, "..", "fso", file_name))
+            fso_q = data.filter(pl.col("__UNNAMED__1").is_not_null())
+            fso_q = fso_q.drop("__UNNAMED__1")
+            fso_q = fso_q.filter(pl.col(fso_q.columns[0])!="Grossregion")
+            fso_q.columns= [str(fso_q[0,c]) for c in fso_q.columns]
+            fso_q = fso_q.drop("None")
+            fso_q = fso_q.rename({"Zeitperiode":"major_region"})
+            fso_q = fso_q.filter(pl.col("major_region")!="Zeitperiode")
+            fso_empl_b2f = fso_q.slice(0,7)
+            fso_empl_b2f.columns = [f"{c}_b2f" if c!="major_region" else c for c in fso_empl_b2f.columns]
+            fso_empl_g2s = fso_q.slice(14,7)
+            fso_empl_g2s.columns = [f"{c}_g2s" if c != "major_region" else c for c in fso_empl_g2s.columns]
+            data = fso_empl_b2f.join(fso_empl_g2s, on="major_region", how="left")
+            del fso_q, fso_empl_b2f, fso_empl_g2s
 
-        return pl.scan_csv(os.path.join(output_dir, "labor_market_macro_variables.csv")).filter(pl.col("month_in_ue_spell") == month_in_ue_spell).drop("month_in_ue_spell").collect()
+            data = (
+                data.unpivot(
+                    index="major_region",
+                    on=pl.selectors.matches(r"^\d{4}-Q\d_(b2f|g2s)$"),
+                    variable_name="key",
+                    value_name="employment",
+                )
+                .with_columns(
+                    pl.col("key").str.split_exact("_", 1)
+                    .struct.rename_fields(["quarter", "noga_sector"])
+                )
+                .unnest("key")
+                .with_columns(
+                    pl.col("employment").cast(pl.Float64),
+                    # first day of the quarter, for sorting and the 1-year lag
+                    quarter_date=pl.date(
+                        pl.col("quarter").str.slice(0, 4).cast(pl.Int32),
+                        (pl.col("quarter").str.slice(-1).cast(pl.Int32) - 1) * 3 + 1,
+                        1,
+                    ),
+                )
+            )
 
-    def generate(eval_window=eval_window):
+            lag = data.select(
+                "major_region",
+                "noga_sector",
+                pl.col("quarter_date").dt.offset_by("1y"),
+                pl.col("employment").alias("employment_lag4"),
+            )
+
+            data = (
+                data.join(lag, on=["major_region", "noga_sector", "quarter_date"], how="left")
+                .with_columns(
+                    growth_yoy=(pl.col("employment") - pl.col("employment_lag4"))
+                               / pl.col("employment_lag4")
+                )
+                .sort("major_region", "noga_sector", "quarter_date")
+                .select(
+                    "major_region", "quarter", "quarter_date", "noga_sector",
+                    "employment", "employment_lag4", "growth_yoy",
+                )
+            )
+            data = data.rename({"growth_yoy":variable_name})
+            data = data.select("major_region", "noga_sector", "quarter", "empl_growth_rate_yoy")
+            data = data.filter(pl.col("empl_growth_rate_yoy").is_not_null())
+            data = data.with_columns((pl.col("empl_growth_rate_yoy")*100).round(2))
+            data = data.with_columns(pl.col("noga_sector").replace_strict({"b2f":"B-F", "g2s":"G-S"}))
+        else:
+            data = pl.read_excel(os.path.join(input_dir, "..", "fso", file_name))
+            data = data.filter(pl.col("__UNNAMED__1").is_not_null())
+            data = data.drop("__UNNAMED__1")
+            data.columns = [f"{data[0, _]}_{data[1, _]}" for _ in range(len(data.columns))]
+            data = data.drop("None_None")
+            data = data.rename({"Zeitperiode_Grossregion":"major_region"})
+            data = data.filter(~pl.col("major_region").is_in(["Grossregion", "Zeitperiode"]))
+            data = data.with_columns(pl.selectors.contains("Q").cast(pl.Float64))
+            data = (
+                data.unpivot(index="major_region", variable_name="quarter", value_name=variable_name)
+                .with_columns(
+                    pl.col("quarter").str.strip_chars_end("_"),
+                    pl.col(variable_name).cast(pl.Float64, strict=False),
+                )
+                .select("major_region", "quarter", variable_name)
+                .sort("major_region", "quarter")
+            )
+
+        data = data.with_columns(pl.col("quarter").str.replace("-", ""))
+
+        return data
+
+    def generate(self) -> None:
         seco_amstat = pl.read_excel(os.path.join(input_dir, "2.1 Arbeitslosenquoten.xlsx"))
         seco_amstat.columns = [f"{seco_amstat[0, _]}_{seco_amstat[1, _]}" for _ in range(len(seco_amstat.columns))]
         seco_amstat = seco_amstat.slice(offset=2)
@@ -755,10 +858,10 @@ def fetch_or_generate_labor_market_macro_variables(month_in_ue_spell:int, eval_w
             .with_columns(
                 pl.date(
                     year=pl.col("period").str.split(" ").list.get(1).cast(pl.Int32),
-                    month=pl.col("period").str.split(" ").list.get(0).replace_strict(MONTHS_DE, return_dtype=pl.Int8),
+                    month=pl.col("period").str.split(" ").list.get(0).replace_strict(self.MONTHS_DE, return_dtype=pl.Int8),
                     day=1,
                 ).alias("month"),
-                pl.col("measure").replace_strict(MEASURES),
+                pl.col("measure").replace_strict(self.MEASURES),
                 pl.col("value").cast(pl.Float64, strict=False),
             )
             .drop("period")
@@ -770,97 +873,10 @@ def fetch_or_generate_labor_market_macro_variables(month_in_ue_spell:int, eval_w
         seco_amstat = seco_amstat.with_columns((pl.col("registered_ue")*100/pl.col("ue_rate")).round(0).cast(pl.Int64).alias("labor_force")).drop("registered_ue")
         seco_amstat = seco_amstat.with_columns(pl.col("registered_jobseekers").cast(pl.Int64))
 
-        seco_amstat = seco_amstat.with_columns(pl.col("canton").replace(CANTON_NAME_TO_ABBR).alias("canton"))
+        seco_amstat = seco_amstat.with_columns(pl.col("canton").replace(self.CANTON_NAME_TO_ABBR).alias("canton"))
 
-        def _read_fso_data(file_name:str, variable_name:str):
-            if file_name=="CH1.BESTA,DF_BESTA_EMPL2,1.0.0,filtered,2026-12-20 17-27-32.xlsx":
-                data = pl.read_excel(os.path.join(input_dir, "..", "fso", file_name))
-                fso_q = data.filter(pl.col("__UNNAMED__1").is_not_null())
-                fso_q = fso_q.drop("__UNNAMED__1")
-                fso_q = fso_q.filter(pl.col(fso_q.columns[0])!="Grossregion")
-                fso_q.columns= [str(fso_q[0,c]) for c in fso_q.columns]
-                fso_q = fso_q.drop("None")
-                fso_q = fso_q.rename({"Zeitperiode":"major_region"})
-                fso_q = fso_q.filter(pl.col("major_region")!="Zeitperiode")
-                fso_empl_b2f = fso_q.slice(0,7)
-                fso_empl_b2f.columns = [f"{c}_b2f" if c!="major_region" else c for c in fso_empl_b2f.columns]
-                fso_empl_g2s = fso_q.slice(14,7)
-                fso_empl_g2s.columns = [f"{c}_g2s" if c != "major_region" else c for c in fso_empl_g2s.columns]
-                data = fso_empl_b2f.join(fso_empl_g2s, on="major_region", how="left")
-                del fso_q, fso_empl_b2f, fso_empl_g2s
-
-                data = (
-                    data.unpivot(
-                        index="major_region",
-                        on=pl.selectors.matches(r"^\d{4}-Q\d_(b2f|g2s)$"),
-                        variable_name="key",
-                        value_name="employment",
-                    )
-                    .with_columns(
-                        pl.col("key").str.split_exact("_", 1)
-                        .struct.rename_fields(["quarter", "noga_sector"])
-                    )
-                    .unnest("key")
-                    .with_columns(
-                        pl.col("employment").cast(pl.Float64),
-                        # first day of the quarter, for sorting and the 1-year lag
-                        quarter_date=pl.date(
-                            pl.col("quarter").str.slice(0, 4).cast(pl.Int32),
-                            (pl.col("quarter").str.slice(-1).cast(pl.Int32) - 1) * 3 + 1,
-                            1,
-                        ),
-                    )
-                )
-
-                lag = data.select(
-                    "major_region",
-                    "noga_sector",
-                    pl.col("quarter_date").dt.offset_by("1y"),
-                    pl.col("employment").alias("employment_lag4"),
-                )
-
-                data = (
-                    data.join(lag, on=["major_region", "noga_sector", "quarter_date"], how="left")
-                    .with_columns(
-                        growth_yoy=(pl.col("employment") - pl.col("employment_lag4"))
-                                   / pl.col("employment_lag4")
-                    )
-                    .sort("major_region", "noga_sector", "quarter_date")
-                    .select(
-                        "major_region", "quarter", "quarter_date", "noga_sector",
-                        "employment", "employment_lag4", "growth_yoy",
-                    )
-                )
-                data = data.rename({"growth_yoy":variable_name})
-                data = data.select("major_region", "noga_sector", "quarter", "empl_growth_rate_yoy")
-                data = data.filter(pl.col("empl_growth_rate_yoy").is_not_null())
-                data = data.with_columns((pl.col("empl_growth_rate_yoy")*100).round(2))
-                data = data.with_columns(pl.col("noga_sector").replace_strict({"b2f":"B-F", "g2s":"G-S"}))
-            else:
-                data = pl.read_excel(os.path.join(input_dir, "..", "fso", file_name))
-                data = data.filter(pl.col("__UNNAMED__1").is_not_null())
-                data = data.drop("__UNNAMED__1")
-                data.columns = [f"{data[0, _]}_{data[1, _]}" for _ in range(len(data.columns))]
-                data = data.drop("None_None")
-                data = data.rename({"Zeitperiode_Grossregion":"major_region"})
-                data = data.filter(~pl.col("major_region").is_in(["Grossregion", "Zeitperiode"]))
-                data = data.with_columns(pl.selectors.contains("Q").cast(pl.Float64))
-                data = (
-                    data.unpivot(index="major_region", variable_name="quarter", value_name=variable_name)
-                    .with_columns(
-                        pl.col("quarter").str.strip_chars_end("_"),
-                        pl.col(variable_name).cast(pl.Float64, strict=False),
-                    )
-                    .select("major_region", "quarter", variable_name)
-                    .sort("major_region", "quarter")
-                )
-
-            data = data.with_columns(pl.col("quarter").str.replace("-", ""))
-
-            return data
-
-        fso = _read_fso_data(file_name="CH1.BESTA,DF_BESTA_PREV2,1.0.0,filtered,2026-12-20 13-47-18.xlsx", variable_name="employment_prospects_indicator").join(
-            _read_fso_data(file_name="CH1.BESTA,DF_BESTA_VAC2,1.0.0,filtered,2026-12-20 13-44-31.xlsx", variable_name="open_vacancies"),
+        fso = self._read_fso_data(file_name="CH1.BESTA,DF_BESTA_PREV2,1.0.0,filtered,2026-12-20 13-47-18.xlsx", variable_name="employment_prospects_indicator").join(
+            self._read_fso_data(file_name="CH1.BESTA,DF_BESTA_VAC2,1.0.0,filtered,2026-12-20 13-44-31.xlsx", variable_name="open_vacancies"),
             on=["major_region", "quarter"],
             how="full",
         )
@@ -868,10 +884,10 @@ def fetch_or_generate_labor_market_macro_variables(month_in_ue_spell:int, eval_w
         fso = fso.drop(pl.selectors.ends_with("_right"))
         fso = fso.with_columns(pl.col("open_vacancies").cast(pl.Int64))
         fso = fso.with_columns(pl.col("quarter").replace("-", ""))
-        fso_empl_growth = _read_fso_data("CH1.BESTA,DF_BESTA_EMPL2,1.0.0,filtered,2026-12-20 17-27-32.xlsx", "empl_growth_rate_yoy""")
+        fso_empl_growth = self._read_fso_data("CH1.BESTA,DF_BESTA_EMPL2,1.0.0,filtered,2026-12-20 17-27-32.xlsx", "empl_growth_rate_yoy""")
 
         inflows = (
-            InflowsIntoUnemployment(eval_window=eval_window)
+            InflowsIntoUnemployment(eval_window=self.eval_window)
             .return_selected_inflows(lazy_mode=True, collapse=False)
             .select(["spell_id_ue","pid", "month", "month_in_ue_spell"])
             .collect()
@@ -882,7 +898,7 @@ def fetch_or_generate_labor_market_macro_variables(month_in_ue_spell:int, eval_w
             .with_columns(pl.date(pl.col("monat").str.slice(0,4).cast(pl.Int64), pl.col("monat").str.slice(4,2).cast(pl.Int64),1).alias("month"))
             .drop("monat")
             .rename({"persnr":"pid", "kanton":"canton", "berater_id":"caseworker_id", "rav_id":"pes_id"})
-            .with_columns(pl.col("canton").replace_strict(CANTON_TO_MAJOR_REGION).alias("major_region"))
+            .with_columns(pl.col("canton").replace_strict(self.CANTON_TO_MAJOR_REGION).alias("major_region"))
             .with_columns(
                 pl.concat_str(
                     pl.col("month").dt.year(),
@@ -945,11 +961,12 @@ def fetch_or_generate_labor_market_macro_variables(month_in_ue_spell:int, eval_w
 
         labor_market_macro_vars = labor_market_macro_vars.drop("quarter", "month", "pid")
         os.makedirs(output_dir, exist_ok=True)
-        labor_market_macro_vars.write_csv(os.path.join(output_dir, "labor_market_macro_variables.csv"))
+        labor_market_macro_vars.write_csv(self.path)
 
-    return fetch()
 
-def fetch_or_generate_regional_variables(month_in_ue_spell:int, eval_window:Tuple=eval_window) -> pl.DataFrame:
+class RegionalVariables(MonthlyCovariates):
+    """Municipality, canton and major region."""
+    file_name = "regional_variables.csv"
 
     CANTON_TO_MAJOR_REGION = {
         # 'Keine Angaben': "Missing",
@@ -1012,17 +1029,10 @@ def fetch_or_generate_regional_variables(month_in_ue_spell:int, eval_window:Tupl
         'TI': 'Ticino',
     }
 
-    def fetch(month_in_ue_spell=month_in_ue_spell) -> pl.DataType:
-        if not os.path.exists(os.path.join(output_dir, "regional_variables.csv")):
-            os.makedirs(os.path.join(output_dir), exist_ok=True)
-            generate()
-
-        return pl.scan_csv(os.path.join(output_dir, "regional_variables.csv")).filter(pl.col("month_in_ue_spell") == month_in_ue_spell).drop("month_in_ue_spell").collect()
-
-    def generate(eval_window=eval_window):
+    def generate(self) -> None:
         # data
         inflows = (
-            InflowsIntoUnemployment(eval_window=eval_window)
+            InflowsIntoUnemployment(eval_window=self.eval_window)
             .return_selected_inflows()
             .select("spell_id_ue", "pid", "month", "month_in_ue_spell")
         )
@@ -1076,10 +1086,10 @@ def fetch_or_generate_regional_variables(month_in_ue_spell:int, eval_window:Tupl
         }).cast(pl.Categorical()).alias("municipality_population_size")).drop("groessenklasse")
 
         # canton
-        regional_variables = regional_variables.with_columns(pl.col("kanton").replace(CANTON_TO_ENGLISCH).alias("canton"))
+        regional_variables = regional_variables.with_columns(pl.col("kanton").replace(self.CANTON_TO_ENGLISCH).alias("canton"))
 
         # major region
-        regional_variables = regional_variables.with_columns(pl.col("kanton").replace(CANTON_TO_MAJOR_REGION).alias("major_region"))
+        regional_variables = regional_variables.with_columns(pl.col("kanton").replace(self.CANTON_TO_MAJOR_REGION).alias("major_region"))
         regional_variables = regional_variables.drop("kanton")
 
         #
@@ -1090,24 +1100,17 @@ def fetch_or_generate_regional_variables(month_in_ue_spell:int, eval_window:Tupl
 
         os.makedirs(output_dir, exist_ok=True)
         regional_variables = regional_variables.drop("pid", "month")
-        regional_variables.write_csv(os.path.join(output_dir, "regional_variables.csv"))
-
-    return fetch()
-
-def fetch_or_generate_sanction_variables(month_in_ue_spell:int, eval_window:Tuple=eval_window) -> pl.DataFrame:
+        regional_variables.write_csv(self.path)
 
 
-    def fetch(month_in_ue_spell=month_in_ue_spell):
-        if not os.path.exists(os.path.join(output_dir, "sanction_variables.csv")):
-            os.makedirs(output_dir, exist_ok=True)
-            generate()
+class SanctionVariables(MonthlyCovariates):
+    """Sanction days."""
+    file_name = "sanction_variables.csv"
 
-        return pl.scan_csv(os.path.join(output_dir,"sanction_variables.csv")).filter(pl.col("month_in_ue_spell") == month_in_ue_spell).drop("month_in_ue_spell").collect()
-
-    def generate(eval_window=eval_window):
+    def generate(self) -> None:
         # data
         inflows = (
-            InflowsIntoUnemployment(eval_window=eval_window)
+            InflowsIntoUnemployment(eval_window=self.eval_window)
             .return_selected_inflows()
             .select("spell_id_ue", "pid", "month", "month_in_ue_spell")
         )
@@ -1146,24 +1149,17 @@ def fetch_or_generate_sanction_variables(month_in_ue_spell:int, eval_window:Tupl
         # sanction_data = sanction_data.with_columns(pl.when(pl.col("self_inflicted_unemployment")>0).then(True).otherwise(False).alias(f"at_least_once_sanctioned_for_insufficient_search_efforts")).drop("self_inflicted_unemployment")
 
         os.makedirs(output_dir, exist_ok=True)
-        sanction_data.write_csv(os.path.join(output_dir, "sanction_variables.csv"))
-
-    return fetch()
-
-def fetch_or_generate_search_effort_variables(month_in_ue_spell:int, eval_window:Tuple=eval_window) -> pl.DataFrame:
+        sanction_data.write_csv(self.path)
 
 
-    def fetch(month_in_ue_spell=month_in_ue_spell) -> pl.DataFrame:
-        if not os.path.exists(os.path.join(output_dir, "search_effort_variables.csv")):
-            os.makedirs(output_dir, exist_ok=True)
-            generate()
+class SearchEffortVariables(MonthlyCovariates):
+    """Applications and assessment of job search efforts."""
+    file_name = "search_effort_variables.csv"
 
-        return pl.scan_csv(os.path.join(output_dir, "search_effort_variables.csv")).filter(pl.col("month_in_ue_spell") == month_in_ue_spell).drop("month_in_ue_spell").collect()
-
-    def generate(eval_window=eval_window):
+    def generate(self) -> None:
         # data
         inflows = (
-            InflowsIntoUnemployment(eval_window=eval_window)
+            InflowsIntoUnemployment(eval_window=self.eval_window)
             .return_selected_inflows()
             .select("spell_id_ue", "pid", "month", "month_in_ue_spell")
         )
@@ -1198,11 +1194,12 @@ def fetch_or_generate_search_effort_variables(month_in_ue_spell:int, eval_window
         search_efforts_data = search_efforts_data.drop("num_applications")
 
         os.makedirs(output_dir, exist_ok=True)
-        search_efforts_data.write_csv(os.path.join(output_dir, "search_effort_variables.csv"))
+        search_efforts_data.write_csv(self.path)
 
-    return fetch()
 
-def fetch_or_generate_covs_at_inflow(eval_window:Tuple=eval_window):
+class CovariatesAtInflow(Covariates):
+    """Covariates measured in the month of inflow into unemployment (one row per spell)."""
+    file_name = "covs_at_inflow.csv"
 
     EXPERIENCE_LAST_OCC_VALUE_DICT = {
         None:"Missing",
@@ -1252,17 +1249,40 @@ def fetch_or_generate_covs_at_inflow(eval_window:Tuple=eval_window):
         "Less Knowledge Intensive Services": "Low-Tech Manufacturing/Less Knowledge-Intensive Services",
     }
 
-    def fetch():
-        if os.path.exists(os.path.join(output_dir, "covs_at_inflow.csv")):
-            return pl.read_csv(os.path.join(output_dir, "covs_at_inflow.csv"))
-        else:
-            generate()
+    @staticmethod
+    def _isco_lookup(codes: pl.DataFrame, folder: str, indicator: str) -> pl.DataFrame:
+        """One row per isco4d, with values from the most detailed ISCO level
+        at which `indicator` is available (4 -> 3 -> 2 -> 1 digits)."""
 
-    def generate(eval_window=eval_window):
+        def read_level(level: int) -> pl.DataFrame:
+            key = f"isco{level}d"
+            return (
+                pl.read_csv(os.path.join(folder, f"{key}.csv"), infer_schema_length=None)
+                .rename(lambda c: c.replace("_last_occ", ""))
+                .filter(pl.col(indicator).is_not_null())
+                .unique(key, keep="first", maintain_order=True)
+                .select(
+                    pl.col(key).alias("key"),
+                    pl.exclude(r"^isco\dd$").name.prefix("last_occ_"),
+                )
+            )
+
+        return pl.concat(
+            [
+                codes
+                .with_columns((pl.col("isco4d") // 10 ** (4 - level)).alias("key"))
+                .join(read_level(level), on="key", how="inner")
+                .drop("key")
+                for level in (4, 3, 2, 1)
+            ],
+            how="diagonal_relaxed",
+        ).unique("isco4d", keep="first", maintain_order=True)
+
+    def generate(self) -> None:
         # covariates measured relative to month of inflow into unemployment
         print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Generating covariates measured relative to month of inflow into unemployment")
         covs_at_inflow = (
-            InflowsIntoUnemployment(eval_window=eval_window)
+            InflowsIntoUnemployment(eval_window=self.eval_window)
                           .return_selected_inflows()
                           .filter(pl.col("month_in_ue_spell") == 1)
                           .select(["spell_id_ue", "inflow_month_ue", "pid"])
@@ -1299,7 +1319,7 @@ def fetch_or_generate_covs_at_inflow(eval_window:Tuple=eval_window):
         # null_count_check = null_count_check.sum()
 
         # experience, skill profile and role of last employment
-        for variable, (value_dict, var_label) in {"erfahrung":(EXPERIENCE_LAST_OCC_VALUE_DICT, "experience"), "funktion":(ROLE_LAST_OCC_VALUES_DICT, "role"), "qualifikation":(QUAL_LAST_OCC_VALUES_DICT, "qualification")}.items():
+        for variable, (value_dict, var_label) in {"erfahrung":(self.EXPERIENCE_LAST_OCC_VALUE_DICT, "experience"), "funktion":(self.ROLE_LAST_OCC_VALUES_DICT, "role"), "qualifikation":(self.QUAL_LAST_OCC_VALUES_DICT, "qualification")}.items():
             covs_at_inflow = covs_at_inflow.with_columns(pl.col(variable).replace_strict(value_dict).alias(f"last_occ_{var_label}"))
             covs_at_inflow = covs_at_inflow.drop(variable)
         del variable, value_dict, var_label
@@ -1319,34 +1339,6 @@ def fetch_or_generate_covs_at_inflow(eval_window:Tuple=eval_window):
         # del onet_digi_skill_avg
 
         # - AMS digital competencies (ISCO 4-digit) // - routine-task intensity (ISCO 4-digit)
-        def isco_lookup(codes: pl.DataFrame, folder: str, indicator: str) -> pl.DataFrame:
-            """One row per isco4d, with values from the most detailed ISCO level
-            at which `indicator` is available (4 -> 3 -> 2 -> 1 digits)."""
-
-            def read_level(level: int) -> pl.DataFrame:
-                key = f"isco{level}d"
-                return (
-                    pl.read_csv(os.path.join(folder, f"{key}.csv"), infer_schema_length=None)
-                    .rename(lambda c: c.replace("_last_occ", ""))
-                    .filter(pl.col(indicator).is_not_null())
-                    .unique(key, keep="first", maintain_order=True)
-                    .select(
-                        pl.col(key).alias("key"),
-                        pl.exclude(r"^isco\dd$").name.prefix("last_occ_"),
-                    )
-                )
-
-            return pl.concat(
-                [
-                    codes
-                    .with_columns((pl.col("isco4d") // 10 ** (4 - level)).alias("key"))
-                    .join(read_level(level), on="key", how="inner")
-                    .drop("key")
-                    for level in (4, 3, 2, 1)
-                ],
-                how="diagonal_relaxed",
-            ).unique("isco4d", keep="first", maintain_order=True)
-
         raw_dir = os.path.join(os.getcwd(), "data", "raw")
         isco_codes = last_occ.select("isco4d").unique().drop_nulls()
 
@@ -1355,7 +1347,7 @@ def fetch_or_generate_covs_at_inflow(eval_window:Tuple=eval_window):
             ("isco_to_routine_classification", "non_routine_analytic"),
         ]:
             last_occ = last_occ.join(
-                isco_lookup(isco_codes, os.path.join(raw_dir, folder), indicator),
+                self._isco_lookup(isco_codes, os.path.join(raw_dir, folder), indicator),
                 on="isco4d",
                 how="left",
                 validate="m:1",
@@ -1363,7 +1355,7 @@ def fetch_or_generate_covs_at_inflow(eval_window:Tuple=eval_window):
 
         # - ISCO 1-digit code of last occupation in last employment
         last_occ = last_occ.with_columns((pl.col("isco4d")//1000).alias("isco1d"))
-        last_occ = last_occ.with_columns(pl.col("isco1d").replace_strict(ISCO1D_VALUES_DICT, return_dtype=pl.String).alias("last_occ_isco1d"))
+        last_occ = last_occ.with_columns(pl.col("isco1d").replace_strict(self.ISCO1D_VALUES_DICT, return_dtype=pl.String).alias("last_occ_isco1d"))
 
         last_occ = last_occ.with_columns(
             pl.when(pl.col("isco1d").is_null()).then(pl.lit("Unclassified"))
@@ -1424,36 +1416,33 @@ def fetch_or_generate_covs_at_inflow(eval_window:Tuple=eval_window):
         covs_at_inflow = covs_at_inflow.with_columns(pl.when(pl.col("last_employer_sector_classification").is_in(["High-tech manufacturing", "Less Knowledge Intensive Services", "Low-tech manufacturing", "Knowledge Intensive Services"])).then(pl.col("last_employer_sector_classification")).otherwise(pl.lit("Unclassified")).alias("last_employer_sector_classification"))
 
         os.makedirs(output_dir, exist_ok=True)
-        covs_at_inflow.write_csv(os.path.join(output_dir, "covs_at_inflow.csv"))
-
-    return fetch()
+        covs_at_inflow.write_csv(self.path)
 
 # data fetching function
 def fetch_covariate_data(month_in_ue_spell:int) -> pl.DataFrame:
     print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} --- Fetching covariate data at inflow")
-    covs_at_inflow = fetch_or_generate_covs_at_inflow()
+    covs_at_inflow = CovariatesAtInflow().fetch()
 
     print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} --- Fetching covariate data for month {month_in_ue_spell} in unemployment spell")
     print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} --- Baseline variables")
-    month_specific_covs = fetch_or_generate_baseline_variables(month_in_ue_spell=month_in_ue_spell)
+    month_specific_covs = BaselineVariables().fetch(month_in_ue_spell=month_in_ue_spell)
     print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} --- Benefit variables")
-    month_specific_covs = month_specific_covs.join(fetch_or_generate_benefit_variables(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
+    month_specific_covs = month_specific_covs.join(BenefitVariables().fetch(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
     print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} --- Consultation variables")
-    month_specific_covs = month_specific_covs.join(fetch_or_generate_consultation_variables(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
+    month_specific_covs = month_specific_covs.join(ConsultationVariables().fetch(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
     print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} --- Individual prospective occupational variables")
-    month_specific_covs = month_specific_covs.join(fetch_or_generate_prospective_occ_variables(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
+    month_specific_covs = month_specific_covs.join(ProspectiveOccVariables().fetch(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
     print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} --- Labor market history variables")
-    month_specific_covs = month_specific_covs.join(fetch_or_generate_labor_market_history_variables(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
+    month_specific_covs = month_specific_covs.join(LaborMarketHistoryVariables().fetch(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
     print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} --- Macro variables")
-    month_specific_covs = month_specific_covs.join(fetch_or_generate_labor_market_macro_variables(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
+    month_specific_covs = month_specific_covs.join(LaborMarketMacroVariables().fetch(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
     print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} --- Regional variables")
-    month_specific_covs = month_specific_covs.join(fetch_or_generate_regional_variables(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
+    month_specific_covs = month_specific_covs.join(RegionalVariables().fetch(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
     print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} --- Sanction variables")
-    month_specific_covs = month_specific_covs.join(fetch_or_generate_sanction_variables(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
+    month_specific_covs = month_specific_covs.join(SanctionVariables().fetch(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
     # print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} --- Search effort variables")
-    # month_specific_covs = month_specific_covs.join(fetch_or_generate_search_effort_variables(month_in_ue_spell=month_in_ue_spell, temp_dir=temp_dir, eval_start_year=eval_start_year, eval_end_year=eval_end_year, months_before_inflow_into_ue=months_before_inflow_into_ue), how="left", on="spell_id_ue", validate="1:1")
+    # month_specific_covs = month_specific_covs.join(SearchEffortVariables().fetch(month_in_ue_spell=month_in_ue_spell), how="left", on="spell_id_ue", validate="1:1")
 
     covariates = month_specific_covs.join(covs_at_inflow, on="spell_id_ue", how="left", validate="1:1")
 
     return covariates
-
